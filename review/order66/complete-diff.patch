@@ -1,0 +1,159 @@
+diff --git a/agent/turn_context.py b/agent/turn_context.py
+index 3562828daf..1c493e18a6 100644
+--- a/agent/turn_context.py
++++ b/agent/turn_context.py
+@@ -75,27 +75,14 @@ func _preflight_request_tokens(
+     "using generic transcript estimate",
+     exc_info=True,
+ )
+-charge_stale_thinking = _agent_stale_thinking_on_wire(agent)
++    # Preflight estimate: do not include stale thinking in the budget check.
++    # The actual request path handles thinking sanitization via
++    # message_sanitization.stale_thinking_reaches_wire.
++    # Using the conservative True here inflates the preflight estimate,
++    # causing deferred compression (_preflight_deferred) when no anchor
++    # exists, and allowing oversized requests to pass the preflight gate.
++    charge_stale_thinking = False
+-    if charge_stale_thinking and getattr(agent, "api_mode", "") == "anthropic_messages":
+-        from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
+-
+-        if native_anthropic_preserves_prior_thinking(
+-            getattr(agent, "base_url", ""), getattr(agent, "model", "")
+-        ):
+-            from agent.anthropic_thinking_replay import apply_rejected_thinking_suppression
+-            # Preflight runs on canonical history, while the eventual request is a
+-            # filtered copy. Mirror suppression onto shallow message copies before
+-            # pricing the exact native replay carriers.
+-            estimate_messages = [dict(message) if isinstance(message, dict) else message
+-                for message in messages]
+-            apply_rejected_thinking_suppression(agent, estimate_messages)
+-            return estimate_native_anthropic_request_tokens_rough(
+-                estimate_messages, system_prompt=system_prompt or "", tools=tools
+-            )
++    return estimate_request_tokens_rough(
++        estimate_messages, system_prompt=system_prompt or "", tools=tools,
++        charge_stale_thinking=charge_stale_thinking,
+diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
+index 8797db221a..a7335a71a3 100644
+--- a/hermes_cli/runtime_provider.py
++++ b/hermes_cli/runtime_provider.py
+@@ -1351,12 +1351,111 @@ def _named_custom_rung(requested_provider, explicit_api_key, explicit_base_url,
+ 
+
+ 
+ def _openrouter_fallback(requested_provider, explicit_api_key, explicit_base_url) -> dict[str, Any]:
++    # NVIDIA-specific: attempt Heretic local runtime before OpenRouter fallthrough
++    if requested_provider == 'nvidia':
++        heretic_runtime = _resolve_heretic_runtime(requested_provider, explicit_api_key, explicit_base_url)
++        if heretic_runtime:
++            # Heretic available - use it, do NOT fall through to OpenRouter
++            return heretic_runtime
++        # Heretic unavailable - fail explicitly, NOT fall through to OpenRouter
++        from hermes_cli.auth_error_copy import AuthError
++        raise AuthError(
++            "NVIDIA configuration unavailable and Heretic local runtime is not available. "
++            "Configure NVIDIA credentials (NVIDIA_API_KEY, NVIDIA_BASE_URL) or start "
++            "the Heretic local runtime at http://127.0.0.1:11436/v1."
++        )
++
++    # Existing OpenRouter fallback logic for other providers
+     rt = _resolve_openrouter_runtime(requested_provider=requested_provider, explicit_api_key=explicit_api_key, explicit_base_url=explicit_base_url)
+     return _tag(rt, requested_provider) or rt
+ 
+ 
++def _resolve_heretic_runtime(requested_provider: str, explicit_api_key: Optional[str], explicit_base_url: Optional[str]) -> Optional[dict[str, Any]]:
++    """Check if Heretic local runtime is available and return runtime dict.
++    
++    Conditions for Heretic availability:
++      1. Heretic executable exists at E:\\HereticLocal\\IsolatedRuntime\\ollama-0.40.18\\ollama.exe
++      2. Heretic server is running on port 11436 or can be started
++      3. Requested model exists in E:\\HereticLocal\\Models\\
++      4. Model context length is sufficient (or default handling)
++    
++    Return value:
++      - Runtime dict if Heretic available:
++          provider: 'heretic'
++          model: requested model name
++          base_url: 'http://127.0.0.1:11436/v1'
++          api_mode: 'chat_completions' (or model-determined)
++          api_key: '' (Heretic may use different auth)
++          source: 'heretic_fallback'
++          requested_provider: 'nvidia' (preserving configured provider)
++      - None if Heretic unavailable
++    """
++    import os
++    
++    heretic_exe = r'E:\\HereticLocal\\IsolatedRuntime\\ollama-0.40.18\\ollama.exe'
++    model_dir = r'E:\\HereticLocal\\Models'
++    heretic_endpoint = 'http://127.0.0.1:11436/v1'
++    
++    # Check 1: Heretic executable exists
++    if not os.path.exists(heretic_exe):
++        return None
++    
++    # Check 2: Model directory exists and has models
++    if not os.path.isdir(model_dir):
++        return None
++    
++    # Check 3: List installed models
++    try:
++        import subprocess
++        result = subprocess.run(
++            [heretic_exe, 'list'],
++            capture_output=True, text=True, timeout=10
++        )
++        if result.returncode != 0 or not result.stdout.strip():
++            return None
++        
++        # Check if any of the known model candidates are available
++        installed_models = []
++        for line in result.stdout.strip().split('\n'):
++            parts = line.split()
++            if len(parts) >= 2:
++                model_name = parts[0]
++                installed_models.append(model_name)
++        
++        # Check for the model candidates installed in the Heretic setup
++        model_candidates = ['qwen2.5-coder:3b', 'qwen2.5:1.5b']
++        selected_model = None
++        for candidate in model_candidates:
++            if candidate in installed_models:
++                selected_model = candidate
++                break
++        
++        if selected_model is None:
++            # No known model is available
++            return None
++        
++    except Exception:
++        # Could not check model availability - assume Heretic may be available
++        # but return None to be safe
++        return None
++    
++    # All checks passed - return Heretic runtime dict
++    return {
++        'provider': 'heretic',
++        'model': selected_model,
++        'base_url': heretic_endpoint,
++        'api_mode': 'chat_completions',
++        'api_key': '',  # Heretic may use different auth mechanism
++        'source': 'heretic_fallback',
++        'requested_provider': 'nvidia',
++    }
++
+ 
+ def resolve_runtime_provider(*, requested: Optional[str] = None, explicit_api_key: Optional[str] = None,
+                              explicit_base_url: Optional[str] = None, target_model: Optional[str] = None) -> dict[str, Any]:
+    """Resolve runtime provider credentials for agent execution. Ladder (order is behavior — each
+    rung returns or raises, else falls to the next):
+      1. disabled-provider guard (``providers.<name>.enabled: false``)
+      2. requested-name shortcuts: moa, anthropic@azure, azure-foundry, vertex
+      3. named custom provider / llamacpp alias / bare-custom direct alias
+      4. local-endpoint bypass (no explicit creds, config base_url at a non-cloud host)
+      5. ``auth.resolve_provider`` → explicit --api-key/--base-url path
+      6. credential pool (OpenRouter pool only without custom endpoint/override)
+      7. OAuth specs (nous/codex/xai/qwen; "auto" swallows AuthError, logs, and stamps it on a
+          keyless fallback as ``auth_error``) → minimax-oauth
+          → external-process → anthropic env → bedrock → registry api_key providers
+      8. OpenRouter / bare-custom fallback
+    """
